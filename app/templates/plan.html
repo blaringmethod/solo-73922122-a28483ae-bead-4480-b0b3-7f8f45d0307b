@@ -42,7 +42,7 @@
 <section class="card">
   <h2>展品与牌号</h2>
   <table class="grid">
-    <thead><tr><th>#</th><th>讲解词</th><th>原现号</th><th>当前所在</th><th>目标号</th><th>状态</th></tr></thead>
+    <thead><tr><th>#</th><th>讲解词</th><th>原现号</th><th>当前所在</th><th>目标号</th><th>状态</th><th>讲解</th></tr></thead>
     <tbody>
       {% for row in rows %}
         <tr class="{% if row.current == row.target %}done{% endif %}">
@@ -60,10 +60,85 @@
               <span class="muted">待换</span>
             {% endif %}
           </td>
+          <td>
+            {% if row.publication %}
+              <span class="tag ok">已发布</span>
+              <span class="muted">#{{ row.publication.id }}</span>
+            {% else %}
+              <span class="muted">未发布</span>
+            {% endif %}
+            <a href="{{ url_for('main.gallery_exhibit', exhibit_id=row.id, plan=plan.id, preview=1) }}">预览</a>
+          </td>
         </tr>
       {% endfor %}
     </tbody>
   </table>
+</section>
+
+<section class="card" id="publish">
+  <h2>发布讲解稿</h2>
+  <p class="hint">
+    选定展品、贴上讲解稿，再选印稿所用的换牌进度（开工前，或某条指令确认之后）。
+    稿中形如「见12号」的引用会在发布时绑定到<strong>当时占该号</strong>的展品；
+    若某个号码在当时没有展品，整稿退回并标出原文，原有讲解保持不变。
+  </p>
+
+  {% if publish_error %}
+    <div class="banner warn">
+      <p>{{ publish_error.message }}</p>
+      {% if publish_error.problems %}
+        <ul class="problem-list">
+          {% for p in publish_error.problems %}
+            <li>第 {{ p.ordinal }} 处「{{ p.raw }}」（第 {{ p.start + 1 }} 字起）</li>
+          {% endfor %}
+        </ul>
+      {% endif %}
+    </div>
+  {% endif %}
+
+  <form method="post" action="{{ url_for('main.publish_explanation', plan_id=plan.id) }}" class="publish-form">
+    <div class="form-row">
+      <label for="exhibit_id">展品</label>
+      <select id="exhibit_id" name="exhibit_id" required>
+        <option value="">请选择展品</option>
+        {% for row in rows %}
+          <option value="{{ row.id }}"
+                  {% if publish_form and publish_form.exhibit_id == row.id|string %}selected{% endif %}>
+            {{ row.position + 1 }}. {{ row.explanation[:24] }}{% if row.explanation|length > 24 %}…{% endif %}
+          </option>
+        {% endfor %}
+      </select>
+    </div>
+
+    <div class="form-row">
+      <label for="basis">换牌进度</label>
+      <select id="basis" name="basis" required>
+        <option value="initial"
+                {% if not publish_form or publish_form.basis == 'initial' %}selected{% endif %}>
+          开工前（尚未换牌）
+        </option>
+        {% for ins in confirmed_instructions %}
+          <option value="instruction:{{ ins.id }}"
+                  {% if publish_form and publish_form.basis == 'instruction:' ~ ins.id %}selected{% endif %}>
+            第 {{ ins.step_index + 1 }} 步确认后（{{ ins.from_number }} → {{ ins.to_number }}，展品「{{ ins.explanation[:12] }}{% if ins.explanation|length > 12 %}…{% endif %}」）
+          </option>
+        {% endfor %}
+      </select>
+    </div>
+
+    <div class="form-row">
+      <label for="publish-text">讲解稿</label>
+      <textarea id="publish-text" name="text" rows="8" required
+                placeholder="粘贴讲解稿；可写「见12号」这样的引用。">{{ publish_form.text if publish_form else '' }}</textarea>
+    </div>
+
+    <p class="hint">
+      引用会显示为当前牌号，点击可跳到原稿指向的那件展品。
+    </p>
+    <div class="actions">
+      <button class="button primary" type="submit">发布讲解</button>
+    </div>
+  </form>
 </section>
 
 <section class="card">

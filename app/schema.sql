@@ -54,6 +54,39 @@ CREATE INDEX IF NOT EXISTS idx_instructions_plan_step
 CREATE INDEX IF NOT EXISTS idx_instructions_confirmed
     ON instructions (plan_id, exhibit_id) WHERE status = 'confirmed';
 
+-- 已发布的讲解稿版本。发布时按选定的换牌进度快照解析「见N号」引用，
+-- 引用绑定到展品身份（exhibit_id），因此之后号码换给别的展品也不影响旧链接。
+CREATE TABLE IF NOT EXISTS explanation_publications (
+    id                      INTEGER PRIMARY KEY AUTOINCREMENT,
+    plan_id                 INTEGER NOT NULL REFERENCES plans (id) ON DELETE CASCADE,
+    exhibit_id              INTEGER NOT NULL REFERENCES exhibits (id) ON DELETE CASCADE,
+    text                    TEXT    NOT NULL,
+    basis_kind              TEXT    NOT NULL CHECK (basis_kind IN ('initial', 'instruction')),
+    basis_instruction_id    INTEGER REFERENCES instructions (id) ON DELETE SET NULL,
+    created_at              TEXT    NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_publications_exhibit
+    ON explanation_publications (exhibit_id, id);
+CREATE INDEX IF NOT EXISTS idx_publications_plan
+    ON explanation_publications (plan_id, id);
+
+-- 一处「见N号」引用：记录原文位置，以及发布时该号上展品的身份。
+CREATE TABLE IF NOT EXISTS explanation_references (
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    publication_id      INTEGER NOT NULL REFERENCES explanation_publications (id) ON DELETE CASCADE,
+    ordinal             INTEGER NOT NULL,
+    start_offset        INTEGER NOT NULL,
+    end_offset          INTEGER NOT NULL,
+    raw_text            TEXT    NOT NULL,
+    target_number       INTEGER NOT NULL,
+    target_exhibit_id   INTEGER NOT NULL REFERENCES exhibits (id) ON DELETE CASCADE,
+    UNIQUE (publication_id, ordinal)
+);
+
+CREATE INDEX IF NOT EXISTS idx_references_publication
+    ON explanation_references (publication_id, ordinal);
+
 -- 上报记录仅作审计，不参与牌号状态计算。
 CREATE TABLE IF NOT EXISTS reports (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,

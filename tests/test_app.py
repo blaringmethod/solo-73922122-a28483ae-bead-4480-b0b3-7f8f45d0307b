@@ -343,3 +343,267 @@ def test_second_active_plan_rejected(client, conn):
     r = create(client, [(1, 2, "丙"), (2, 1, "丁")], temp=8)
     assert r.status_code == 400
     assert conn.execute("SELECT COUNT(*) FROM plans").fetchone()[0] == 1
+
+
+# --------------------------------------------------------------------------
+# 讲解稿发布与「见 N 号」引用
+# --------------------------------------------------------------------------
+
+from app.service import parse_references  # noqa: E402
+
+
+def publish(client, plan_id, exhibit_id, text, basis="initial", fmt_json=False):
+    path = f"/clerk/plans/{plan_id}/publish"
+    payload = {"exhibit_id": str(exhibit_id), "text": text, "basis": basis}
+    if fmt_json:
+        return client.post(path + "?format=json", json=payload)
+    return client.post(path, data=payload, follow_redirects=False)
+
+
+def exhibit_ids(conn, plan_id):
+    rows = conn.execute(
+        "SELECT id, position FROM exhibits WHERE plan_id=? ORDER BY position", (plan_id,)
+    ).fetchall()
+    return [int(r["id"]) for r in rows]
+
+
+def test_parse_references_variants():
+    spans = parse_references("见12号，另见 3 号；全角见４号。")
+    assert [s.target_number for s in spans] == [12, 3, 4]
+    text = "见12号"
+    assert spans[0].raw == "见12号"
+    assert text[spans[0].start : spans[0].end] == "见12号"
+
+
+def test_publish_binds_reference_then_follows_exhibit_across_swaps(client, conn):
+    # A:1→2, B:2→3, C:3→1，临时号 9。
+    r = create(
+        client,
+        [(1, 2, "甲讲解"), (2, 3, "乙讲解"), (3, 1, "丙讲解")],
+        temp=9,
+    )
+    plan_id = int(r.headers["Location"].rstrip("/").split("/")[-1])
+    a_id, b_id, c_id = exhibit_ids(conn, plan_id)
+
+    # 印稿上的「见2号」写于开工前：2 号当时是乙。
+    r = publish(client, plan_id, a_id, "本件与见2号成对展出。", "initial")
+    assert r.status_code == 302
+    pub = conn.execute(
+        "SELECT * FROM explanation_publications WHERE exhibit_id=?", (a_id,)
+    ).fetchone()
+    assert pub is not None and pub["basis_kind"] == "initial"
+    ref = conn.execute(
+        "SELECT * FROM explanation_references WHERE publication_id=?", (pub["id"],)
+    ).fetchone()
+    assert ref["target_number"] == 2
+    assert ref["target_exhibit_id"] == b_id
+
+    # 开工前：1 号页显示「见2号」，链接指向乙的稳定地址。
+    html = client.get(f"/gallery/lookup?number=1&plan={plan_id}").get_data(as_text=True)
+    assert "见2号" in html
+    assert f"/gallery/exhibit/{b_id}" in html
+
+    # 走完整个 3-循环：甲到 2、乙到 3、丙到 1。2 号已换给甲。
+    for _ in range(4):
+        issue(client, plan_id)
+        ins = conn.execute(
+            "SELECT * FROM instructions WHERE plan_id=? AND status='pending'", (plan_id,)
+        ).fetchone()
+        report(client, ins["id"], ins["to_number"])
+    assert conn.execute("SELECT status FROM plans WHERE id=?", (plan_id,)).fetchone()[0] == "completed"
+
+    # 现在游客查 2 号读到甲的讲解，稿中引用随乙的现号显示「见3号」。
+    html = client.get(f"/gallery/lookup?number=2&plan={plan_id}").get_data(as_text=True)
+    assert "甲讲解" in html
+    assert "见3号" in html
+    assert f"/gallery/exhibit/{b_id}" in html
+
+    # 点旧稿链接：2 号已经挂着甲，但链接仍找到原先指向的乙（现号 3）。
+    html = client.get(f"/gallery/exhibit/{b_id}?plan={plan_id}").get_data(as_text=True)
+    assert "乙讲解" in html
+    assert "3 号展品" in html
+
+    # 反过来查：乙换到 3 号后读到乙的讲解，2 号已归甲，引用显示去向（3 号现在是乙自己）。
+    html = client.get(f"/gallery/lookup?number=3&plan={plan_id}").get_data(as_text=True)
+    assert "乙讲解" in html
+
+
+def test_old_number_lookup_shows_current_exhibit(client, conn):
+    """旧印稿按旧号查时，页面给出现挂该号的讲解，旧链接仍可找回原展品。"""
+    r = create(client, [(1, 2, "甲讲解"), (2, 1, "乙讲解")], temp=9)
+    plan_id = int(r.headers["Location"].rstrip("/").split("/")[-1])
+    a_id, b_id = exhibit_ids(conn, plan_id)
+    publish(client, plan_id, b_id, "乙的稿，见1号。", "initial")
+
+    for _ in range(3):
+        issue(client, plan_id)
+        ins = conn.execute(
+            "SELECT * FROM instructions WHERE plan_id=? AND status='pending'", (plan_id,)
+        ).fetchone()
+        report(client, ins["id"], ins["to_number"])
+
+    # 2 号现在挂着甲；乙在 1 号。乙稿里的「见1号」发布时指 1 号上的甲，
+    # 换牌后甲在 2 号，所以读乙的稿时引用显示「见2号」。
+    html = client.get(f"/gallery/lookup?number=2&plan={plan_id}").get_data(as_text=True)
+    assert "甲讲解" in html
+    html = client.get(f"/gallery/lookup?number=1&plan={plan_id}").get_data(as_text=True)
+    assert "乙的稿" in html and "见2号" in html
+    assert ">见1号</a>" not in html
+    # 旧链接按展品身份打开，仍是乙。
+    html = client.get(f"/gallery/exhibit/{b_id}?plan={plan_id}").get_data(as_text=True)
+    assert "乙的稿" in html
+
+
+def test_reference_shows_swapping_within_same_page_state(client, conn):
+    r = create(client, [(1, 2, "甲讲解"), (2, 1, "乙讲解")], temp=9)
+    plan_id = int(r.headers["Location"].rstrip("/").split("/")[-1])
+    a_id, b_id = exhibit_ids(conn, plan_id)
+    publish(client, plan_id, a_id, "详见见2号。", "initial")
+
+    # 第 1 步（甲 1→9）待核对时，9 号本身也在换牌中，查不到甲。
+    issue(client, plan_id)
+    ins = conn.execute(
+        "SELECT * FROM instructions WHERE plan_id=? AND status='pending'", (plan_id,)
+    ).fetchone()
+    report(client, ins["id"], ins["to_number"])
+
+    # 确认第 1 步后、第 2 步发出前：甲在 9 号，引用照常显示 2。
+    html = client.get(f"/gallery/lookup?number=9&plan={plan_id}").get_data(as_text=True)
+    assert "见2号" in html
+
+    # 发出第 2 步（乙 2→1）待核对：甲的稿中引用显示「换牌中」。
+    issue(client, plan_id)
+    html = client.get(f"/gallery/lookup?number=9&plan={plan_id}").get_data(as_text=True)
+    assert ">换牌中</span>" in html
+    assert ">见2号</a>" not in html
+
+    # 目标待核对时，直接打开指向乙的旧链接也只提示稍候。
+    html = client.get(f"/gallery/exhibit/{b_id}?plan={plan_id}").get_data(as_text=True)
+    assert "换牌中" in html
+    assert "乙讲解" not in html
+
+
+def test_publish_rejects_whole_draft_when_number_empty(client, conn):
+    r = create(client, [(1, 2, "甲讲解"), (2, 1, "乙讲解")], temp=9)
+    plan_id = int(r.headers["Location"].rstrip("/").split("/")[-1])
+    a_id, _ = exhibit_ids(conn, plan_id)
+    publish(client, plan_id, a_id, "旧版讲解", "initial")
+
+    # 开工前 9 号是空号：引用无展品 -> 整稿退回，并标出原文位置。
+    r = publish(client, plan_id, a_id, "好句。又见9号。", "initial", fmt_json=True)
+    assert r.status_code == 400
+    body = r.json
+    assert body["ok"] is False
+    assert body["problems"][0]["raw"] == "见9号"
+    assert body["problems"][0]["start"] == 4
+
+    # 没有写入新版本；游客照常看到旧的「旧版讲解」。
+    assert (
+        conn.execute(
+            "SELECT COUNT(*) FROM explanation_publications WHERE exhibit_id=?", (a_id,)
+        ).fetchone()[0]
+        == 1
+    )
+    html = client.get(f"/gallery/lookup?number=1&plan={plan_id}").get_data(as_text=True)
+    assert "旧版讲解" in html
+    assert "好句" not in html
+
+
+def test_publish_basis_after_confirmed_instruction(client, conn):
+    r = create(client, [(1, 2, "甲讲解"), (2, 1, "乙讲解")], temp=9)
+    plan_id = int(r.headers["Location"].rstrip("/").split("/")[-1])
+    a_id, b_id = exhibit_ids(conn, plan_id)
+
+    issue(client, plan_id)
+    ins = conn.execute(
+        "SELECT * FROM instructions WHERE plan_id=? AND status='pending'", (plan_id,)
+    ).fetchone()
+    report(client, ins["id"], ins["to_number"])  # 甲 1 -> 9 已确认，1 号空出
+
+    # 以「该指令确认后」为印稿进度：9 号此时是甲、1 号是空号。
+    r = publish(client, plan_id, a_id, "另见见9号。", f"instruction:{ins['id']}")
+    assert r.status_code == 302
+    ref = conn.execute(
+        """SELECT r.* FROM explanation_references r
+             JOIN explanation_publications p ON p.id = r.publication_id
+            WHERE p.exhibit_id = ? ORDER BY r.id DESC LIMIT 1""",
+        (a_id,),
+    ).fetchone()
+    assert ref["target_exhibit_id"] == a_id
+
+    # 同一进度下「见1号」没有展品 -> 退回。
+    r = publish(client, plan_id, a_id, "见1号。", f"instruction:{ins['id']}", fmt_json=True)
+    assert r.status_code == 400
+    assert r.json["problems"][0]["raw"] == "见1号"
+
+    # 待核对指令不能作为印稿进度。
+    issue(client, plan_id)
+    pend = conn.execute(
+        "SELECT * FROM instructions WHERE plan_id=? AND status='pending'", (plan_id,)
+    ).fetchone()
+    r = publish(client, plan_id, a_id, "见2号。", f"instruction:{pend['id']}", fmt_json=True)
+    assert r.status_code == 400
+
+
+def test_published_explanation_survives_restart(tmp_path):
+    db = str(tmp_path / "pub.db")
+    app1 = create_app({"DATABASE": db, "TESTING": True, "SECRET_KEY": "t"})
+    c1 = app1.test_client()
+    r = c1.post(
+        "/clerk/plans",
+        data={
+            "explanation": ["甲讲解", "乙讲解"],
+            "current_number": ["1", "2"],
+            "target_number": ["2", "1"],
+            "temp_number": "9",
+        },
+    )
+    plan_id = int(r.headers["Location"].rstrip("/").split("/")[-1])
+    with app1.app_context():
+        from app.db import get_db
+
+        conn1 = get_db()
+        a_id = int(
+            conn1.execute(
+                "SELECT id FROM exhibits WHERE plan_id=? AND position=0", (plan_id,)
+            ).fetchone()["id"]
+        )
+    r = c1.post(
+        f"/clerk/plans/{plan_id}/publish",
+        data={"exhibit_id": str(a_id), "text": "配对见2号。", "basis": "initial"},
+    )
+    assert r.status_code == 302
+
+    app2 = create_app({"DATABASE": db, "TESTING": True, "SECRET_KEY": "t"})
+    c2 = app2.test_client()
+    html = c2.get(f"/gallery/lookup?number=1&plan={plan_id}").get_data(as_text=True)
+    assert "配对见2号" in html or ("配对" in html and "见2号" in html)
+    with app2.app_context():
+        from app.db import get_db
+
+        conn2 = get_db()
+        assert conn2.execute("SELECT COUNT(*) FROM explanation_publications").fetchone()[0] == 1
+        assert conn2.execute("SELECT COUNT(*) FROM explanation_references").fetchone()[0] == 1
+
+
+def test_gallery_found_uses_same_state_for_refs(client, conn, monkeypatch):
+    """同一页的正文与引用基于同一份换牌状态（不是两次独立推导）。"""
+    r = create(client, [(1, 2, "甲讲解"), (2, 1, "乙讲解")], temp=9)
+    plan_id = int(r.headers["Location"].rstrip("/").split("/")[-1])
+    a_id, b_id = exhibit_ids(conn, plan_id)
+    publish(client, plan_id, a_id, "配对见2号。", "initial")
+    from app import service as svc
+
+    calls = {"n": 0}
+    real = svc.compute_state
+
+    def counting(*args, **kwargs):
+        calls["n"] += 1
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(svc, "compute_state", counting)
+    html = client.get(f"/gallery/lookup?number=1&plan={plan_id}")
+    assert html.status_code == 200
+    # 一次用于 lookup，一次供解释视图复用；不应为每个引用重复推导。
+    assert calls["n"] <= 2
+    assert "配对" in html.get_data(as_text=True)

@@ -25,8 +25,12 @@ from .db import write_tx
 from .planner import PlanError, plan_swaps
 
 MAX_EXHIBITS = 12
+MAX_EXPLANATION_LENGTH = 20000
 
 _PLAIN_INT = re.compile(r"^\s*(\d{1,9})\s*$")
+# 旧印稿里的纸质引用，形如「见12号」「见 １２ 号」。
+_REFERENCE = re.compile(r"见\s*([0-9０-９]{1,9})\s*号")
+_FULLWIDTH_DIGITS = str.maketrans("０１２３４５６７８９", "0123456789")
 
 
 def _now() -> str:
@@ -41,6 +45,14 @@ def parse_number(text: str) -> int | None:
 
 class BusinessError(Exception):
     """可展示给馆员的业务错误。"""
+
+
+class PublicationError(BusinessError):
+    """讲解稿发布失败；``problems`` 标出稿中无法解析的引用原文。"""
+
+    def __init__(self, message: str, problems: list[dict] | None = None):
+        super().__init__(message)
+        self.problems = problems or []
 
 
 @dataclass(frozen=True)
@@ -481,9 +493,15 @@ def resolve_lookup_plan(
     return get_active_plan(conn) or get_latest_plan(conn)
 
 
-def lookup(conn: sqlite3.Connection, plan: PlanSummary, number: int) -> LookupResult:
+def lookup(
+    conn: sqlite3.Connection,
+    plan: PlanSummary,
+    number: int,
+    state: PlanState | None = None,
+) -> LookupResult:
     """按号码查讲解；待核对指令的新旧两号一律提示换牌中。"""
-    state = compute_state(conn, plan)
+    if state is None:
+        state = compute_state(conn, plan)
     if state.pending is not None:
         swapping = {
             int(state.pending["from_number"]),
@@ -505,3 +523,283 @@ def gallery_numbers(conn: sqlite3.Connection, plan: PlanSummary) -> list[int]:
     numbers = {int(e["initial_number"]) for e in get_exhibits(conn, plan.id)}
     numbers.add(plan.temp_number)
     return sorted(numbers)
+
+
+# --------------------------------------------------------------------------
+# 讲解稿发布与「见 N 号」引用
+# --------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class ReferenceSpan:
+    """讲解稿里一处「见 N 号」引用（偏移量为原文中的位置）。"""
+
+    ordinal: int
+    start: int
+    end: int
+    raw: str
+    target_number: int
+
+
+@dataclass(frozen=True)
+class ExplanationView:
+    """讲解展示视图：已发布版本优先，否则用原始讲解词。
+
+    ``segments`` 依次为纯文本与引用；引用带着绑定展品的现号 / 换牌中状态。
+    """
+
+    exhibit_id: int
+    publication: sqlite3.Row | None
+    segments: list[dict]
+
+
+def parse_references(text: str) -> list[ReferenceSpan]:
+    """找出稿中所有「见N号」（兼容全角数字与空格）。"""
+    spans: list[ReferenceSpan] = []
+    for ordinal, match in enumerate(_REFERENCE.finditer(text), start=1):
+        number = int(match.group(1).translate(_FULLWIDTH_DIGITS))
+        spans.append(
+            ReferenceSpan(
+                ordinal=ordinal,
+                start=match.start(),
+                end=match.end(),
+                raw=match.group(0),
+                target_number=number,
+            )
+        )
+    return spans
+
+
+def _snapshot_locations(
+    conn: sqlite3.Connection, plan: PlanSummary, instruction_id: int | None
+) -> dict[int, sqlite3.Row]:
+    """按换牌进度快照号码 -> 展品：开工前，或某条已确认指令之后。"""
+    exhibits = get_exhibits(conn, plan.id)
+    by_id = {int(e["id"]): e for e in exhibits}
+    locations = {int(e["initial_number"]): e for e in exhibits}
+    if instruction_id is None:
+        return locations
+    rows = conn.execute(
+        """SELECT * FROM instructions
+            WHERE plan_id = ? AND status = 'confirmed' AND id <= ?
+            ORDER BY id""",
+        (plan.id, instruction_id),
+    ).fetchall()
+    for row in rows:
+        locations.pop(int(row["from_number"]), None)
+        locations[int(row["to_number"])] = by_id[int(row["exhibit_id"])]
+    return locations
+
+
+def _validate_basis(
+    conn: sqlite3.Connection,
+    plan: PlanSummary,
+    basis_kind: str,
+    basis_instruction_id: int | None,
+) -> int | None:
+    if basis_kind == "initial":
+        return None
+    if basis_kind != "instruction":
+        raise BusinessError("换牌进度必须是「开工前」或某条已确认指令。")
+    if basis_instruction_id is None:
+        raise BusinessError("请选择印稿所用的换牌进度。")
+    row = conn.execute(
+        "SELECT * FROM instructions WHERE id = ?", (basis_instruction_id,)
+    ).fetchone()
+    if row is None or int(row["plan_id"]) != plan.id:
+        raise BusinessError("所选换牌进度不属于该方案。")
+    if row["status"] != "confirmed":
+        raise BusinessError("只能选择已确认的指令作为印稿进度。")
+    return int(row["id"])
+
+
+def publish_explanation(
+    conn: sqlite3.Connection,
+    plan_id: int,
+    exhibit_id: int,
+    text: str,
+    *,
+    basis_kind: str,
+    basis_instruction_id: int | None,
+) -> sqlite3.Row:
+    """发布一件展品的讲解稿，并把「见 N 号」绑定到当时占该号的展品。
+
+    若稿中引用到当时没有展品的号码，整稿退回（``PublicationError``），
+    之前已发布的版本保持不变。
+    """
+    plan = get_plan(conn, plan_id)
+    if plan is None:
+        raise BusinessError("方案不存在。")
+    exhibit = conn.execute(
+        "SELECT * FROM exhibits WHERE id = ? AND plan_id = ?",
+        (exhibit_id, plan_id),
+    ).fetchone()
+    if exhibit is None:
+        raise BusinessError("展品不存在或不属于该方案。")
+
+    stored_text = (text or "").strip()
+    if not stored_text:
+        raise BusinessError("讲解稿不能为空。")
+    if len(stored_text) > MAX_EXPLANATION_LENGTH:
+        raise BusinessError(f"讲解稿过长（上限 {MAX_EXPLANATION_LENGTH} 字）。")
+
+    resolved_basis_id = _validate_basis(
+        conn, plan, basis_kind, basis_instruction_id
+    )
+    snapshot = _snapshot_locations(conn, plan, resolved_basis_id)
+    references = parse_references(stored_text)
+    problems = [
+        {
+            "ordinal": ref.ordinal,
+            "raw": ref.raw,
+            "start": ref.start,
+            "end": ref.end,
+            "number": ref.target_number,
+        }
+        for ref in references
+        if ref.target_number not in snapshot
+    ]
+    if problems:
+        detail = "、".join(f"「{p['raw']}」" for p in problems)
+        raise PublicationError(
+            f"稿中 {detail} 所指的号码在当时没有展品，整稿未发布；"
+            "原有讲解保持不变。请核对后重新粘贴。",
+            problems=problems,
+        )
+
+    with write_tx(conn):
+        cur = conn.execute(
+            """INSERT INTO explanation_publications
+                 (plan_id, exhibit_id, text, basis_kind, basis_instruction_id,
+                  created_at)
+               VALUES (?, ?, ?, ?, ?, ?)""",
+            (
+                plan_id,
+                exhibit_id,
+                stored_text,
+                basis_kind,
+                resolved_basis_id,
+                _now(),
+            ),
+        )
+        publication_id = int(cur.lastrowid)
+        for ref in references:
+            conn.execute(
+                """INSERT INTO explanation_references
+                     (publication_id, ordinal, start_offset, end_offset,
+                      raw_text, target_number, target_exhibit_id)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    publication_id,
+                    ref.ordinal,
+                    ref.start,
+                    ref.end,
+                    ref.raw,
+                    ref.target_number,
+                    int(snapshot[ref.target_number]["id"]),
+                ),
+            )
+    row = conn.execute(
+        "SELECT * FROM explanation_publications WHERE id = ?", (publication_id,)
+    ).fetchone()
+    assert row is not None
+    return row
+
+
+def get_latest_publication(
+    conn: sqlite3.Connection, exhibit_id: int
+) -> sqlite3.Row | None:
+    return conn.execute(
+        """SELECT * FROM explanation_publications
+            WHERE exhibit_id = ? ORDER BY id DESC LIMIT 1""",
+        (exhibit_id,),
+    ).fetchone()
+
+
+def get_references(
+    conn: sqlite3.Connection, publication_id: int
+) -> list[sqlite3.Row]:
+    return conn.execute(
+        """SELECT * FROM explanation_references
+            WHERE publication_id = ? ORDER BY ordinal""",
+        (publication_id,),
+    ).fetchall()
+
+
+def explain_exhibit(
+    conn: sqlite3.Connection,
+    plan: PlanSummary,
+    exhibit: sqlite3.Row,
+    state: PlanState | None = None,
+) -> ExplanationView:
+    """生成一件展品的展示内容；引用按同一份当前换牌状态解析。"""
+    if state is None:
+        state = compute_state(conn, plan)
+    exhibit_id = int(exhibit["id"])
+    publication = get_latest_publication(conn, exhibit_id)
+    if publication is None:
+        return ExplanationView(
+            exhibit_id=exhibit_id,
+            publication=None,
+            segments=[{"kind": "text", "text": exhibit["explanation"]}],
+        )
+
+    text = publication["text"]
+    references = get_references(conn, int(publication["id"]))
+    pending = state.pending
+    swapping_numbers: set[int] = set()
+    if pending is not None:
+        swapping_numbers = {
+            int(pending["from_number"]),
+            int(pending["to_number"]),
+        }
+
+    segments: list[dict] = []
+    cursor = 0
+    for ref in references:
+        start, end = int(ref["start_offset"]), int(ref["end_offset"])
+        if start > cursor:
+            segments.append({"kind": "text", "text": text[cursor:start]})
+        target_exhibit_id = int(ref["target_exhibit_id"])
+        current = state.exhibit_numbers.get(target_exhibit_id)
+        # 引用目标按同一份换牌状态显示：正在换牌的号码显示「换牌中」。
+        is_swapping = current is not None and current in swapping_numbers
+        if is_swapping:
+            display = "换牌中"
+        elif current is not None:
+            display = f"见{current}号"
+        else:
+            display = "换牌中"
+        segments.append(
+            {
+                "kind": "ref",
+                "text": display,
+                "raw": ref["raw_text"],
+                "number": int(ref["target_number"]),
+                "current_number": current,
+                "swapping": is_swapping,
+                "exhibit_id": target_exhibit_id,
+            }
+        )
+        cursor = end
+    if cursor < len(text):
+        segments.append({"kind": "text", "text": text[cursor:]})
+    return ExplanationView(
+        exhibit_id=exhibit_id, publication=publication, segments=segments
+    )
+
+
+def latest_publication_map(
+    conn: sqlite3.Connection, plan_id: int
+) -> dict[int, sqlite3.Row]:
+    """每件展品最新一条已发布讲解（无则不在映射中）。"""
+    rows = conn.execute(
+        """SELECT p.* FROM explanation_publications p
+            JOIN (SELECT exhibit_id, MAX(id) AS max_id
+                    FROM explanation_publications
+                   WHERE plan_id = ?
+                   GROUP BY exhibit_id) latest
+              ON latest.max_id = p.id""",
+        (plan_id,),
+    ).fetchall()
+    return {int(r["exhibit_id"]): r for r in rows}

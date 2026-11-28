@@ -34,6 +34,7 @@ def _wants_json() -> bool:
 def _plan_context(conn, plan) -> dict:
     state = service.compute_state(conn, plan)
     exhibits = service.get_exhibits(conn, plan.id)
+    publications = service.latest_publication_map(conn, plan.id)
     rows = [
         {
             "id": int(e["id"]),
@@ -42,8 +43,14 @@ def _plan_context(conn, plan) -> dict:
             "initial": int(e["initial_number"]),
             "target": int(e["target_number"]),
             "current": state.exhibit_numbers[int(e["id"])],
+            "publication": publications.get(int(e["id"])),
         }
         for e in exhibits
+    ]
+    confirmed = [
+        ins
+        for ins in service.get_instructions(conn, plan.id)
+        if ins["status"] == "confirmed"
     ]
     return {
         "plan": plan,
@@ -53,6 +60,7 @@ def _plan_context(conn, plan) -> dict:
         "instructions": service.get_instructions(conn, plan.id),
         "can_issue": state.pending is None and plan.status == "active",
         "empty_number": state.empty_number,
+        "confirmed_instructions": confirmed,
     }
 
 
@@ -215,6 +223,117 @@ def issue_instruction(plan_id: int):
     return redirect(url_for("main.instruction_detail", instruction_id=int(instruction["id"])))
 
 
+@bp.post("/clerk/plans/<int:plan_id>/publish")
+def publish_explanation(plan_id: int):
+    """馆员在方案页选定展品、贴上讲解稿、选择印稿所用的换牌进度并发布。"""
+    conn = get_db()
+    plan = service.get_plan(conn, plan_id)
+    if plan is None:
+        message = "方案不存在。"
+        if _wants_json():
+            return jsonify({"ok": False, "error": message}), 404
+        return render_template("not_found.html", message=message), 404
+
+    form = request.get_json(silent=True) if request.is_json else request.form
+    if form is None:
+        form = {}
+    exhibit_id_raw = str(form.get("exhibit_id") or "").strip()
+    if not exhibit_id_raw.isdigit():
+        message = "请选择要发布讲解的展品。"
+        if _wants_json():
+            return jsonify({"ok": False, "error": message}), 400
+        flash(message, "error")
+        return redirect(url_for("main.plan_detail", plan_id=plan_id))
+
+    # 表单用一个下拉框：initial 或 instruction:<id>；JSON 也可分开传。
+    basis_raw = str(form.get("basis") or "").strip()
+    if basis_raw:
+        if basis_raw == "initial":
+            basis_kind, basis_instruction_raw = "initial", ""
+        elif basis_raw.startswith("instruction:"):
+            basis_kind = "instruction"
+            basis_instruction_raw = basis_raw.split(":", 1)[1]
+        else:
+            message = "换牌进度选择无效。"
+            if _wants_json():
+                return jsonify({"ok": False, "error": message}), 400
+            flash(message, "error")
+            return redirect(url_for("main.plan_detail", plan_id=plan_id))
+    else:
+        basis_kind = str(form.get("basis_kind") or "").strip()
+        basis_instruction_raw = str(form.get("basis_instruction_id") or "").strip()
+    basis_instruction_id = (
+        int(basis_instruction_raw) if basis_instruction_raw.isdigit() else None
+    )
+    try:
+        publication = service.publish_explanation(
+            conn,
+            plan_id,
+            int(exhibit_id_raw),
+            form.get("text", ""),
+            basis_kind=basis_kind,
+            basis_instruction_id=basis_instruction_id,
+        )
+        if _wants_json():
+            references = service.get_references(conn, int(publication["id"]))
+            return jsonify(
+                {
+                    "ok": True,
+                    "publication": {
+                        "id": int(publication["id"]),
+                        "exhibit_id": int(publication["exhibit_id"]),
+                        "basis_kind": publication["basis_kind"],
+                        "basis_instruction_id": publication[
+                            "basis_instruction_id"
+                        ],
+                        "references": [
+                            {
+                                "ordinal": int(ref["ordinal"]),
+                                "raw": ref["raw_text"],
+                                "target_number": int(ref["target_number"]),
+                                "target_exhibit_id": int(ref["target_exhibit_id"]),
+                            }
+                            for ref in references
+                        ],
+                    },
+                }
+            )
+    except service.PublicationError as exc:
+        if _wants_json():
+            return (
+                jsonify(
+                    {
+                        "ok": False,
+                        "error": str(exc),
+                        "problems": exc.problems,
+                    }
+                ),
+                400,
+            )
+        flash(str(exc), "error")
+        return (
+            render_template(
+                "plan.html",
+                **_plan_context(conn, plan),
+                publish_error={"message": str(exc), "problems": exc.problems},
+                publish_form={
+                    "exhibit_id": exhibit_id_raw,
+                    "basis": basis_raw or basis_kind,
+                    "text": form.get("text", ""),
+                },
+            ),
+            400,
+        )
+    except BusinessError as exc:
+        if _wants_json():
+            return jsonify({"ok": False, "error": str(exc)}), 400
+        flash(str(exc), "error")
+        return redirect(url_for("main.plan_detail", plan_id=plan_id))
+
+    flash("讲解稿已发布，稿中的号码引用已绑定到发布时的展品。", "success")
+    return redirect(url_for("main.plan_detail", plan_id=plan_id))
+
+
 @bp.get("/clerk/instructions/<int:instruction_id>")
 def instruction_detail(instruction_id: int):
     conn = get_db()
@@ -289,6 +408,66 @@ def gallery():
     )
 
 
+@bp.get("/gallery/exhibit/<int:exhibit_id>")
+def gallery_exhibit(exhibit_id: int):
+    """按展品身份打开讲解（旧稿引用的稳定链接）。
+
+    号码可能已经换给别的展品，但这里始终解析到原稿指向的那件展品；
+    若它正在换牌（待核对），只提示稍候。
+    """
+    conn = get_db()
+    plan_id_raw = request.args.get("plan", "").strip()
+    plan = service.resolve_lookup_plan(
+        conn, int(plan_id_raw) if plan_id_raw.isdigit() else None
+    )
+    if plan is None:
+        return render_template(
+            "gallery.html", plan=None, numbers=[], result=None, query=None,
+            explanation=None,
+        ), 404
+
+    exhibits = service.get_exhibits(conn, plan.id)
+    exhibit = next((e for e in exhibits if int(e["id"]) == exhibit_id), None)
+    if exhibit is None:
+        return render_template("not_found.html", message="讲解指向的展品不存在。"), 404
+
+    state = service.compute_state(conn, plan)
+    current = state.exhibit_numbers.get(exhibit_id)
+    swapping = set()
+    if state.pending is not None:
+        swapping = {
+            int(state.pending["from_number"]),
+            int(state.pending["to_number"]),
+        }
+
+    numbers = service.gallery_numbers(conn, plan)
+    if current is None or current in swapping:
+        result = service.LookupResult(
+            query=current if current is not None else 0, kind="swapping", exhibit=exhibit
+        )
+        return render_template(
+            "gallery.html",
+            plan=plan,
+            numbers=numbers,
+            result=result,
+            query=str(current) if current is not None else "",
+            explanation=None,
+            aimed_at_exhibit=True,
+        )
+
+    result = service.LookupResult(query=current, kind="found", exhibit=exhibit)
+    explanation = service.explain_exhibit(conn, plan, exhibit, state)
+    return render_template(
+        "gallery.html",
+        plan=plan,
+        numbers=numbers,
+        result=result,
+        query=str(current),
+        explanation=explanation,
+        aimed_at_exhibit=True,
+    )
+
+
 @bp.get("/gallery/lookup")
 def gallery_lookup():
     conn = get_db()
@@ -311,16 +490,22 @@ def gallery_lookup():
                 numbers=numbers,
                 result=None,
                 query=raw,
+                explanation=None,
                 error="请输入墙上的号码（纯数字）。",
             ),
             400,
         )
 
-    result = service.lookup(conn, plan, int(raw))
+    state = service.compute_state(conn, plan)
+    result = service.lookup(conn, plan, int(raw), state)
+    explanation = None
+    if result.kind == "found":
+        explanation = service.explain_exhibit(conn, plan, result.exhibit, state)
     return render_template(
         "gallery.html",
         plan=plan,
         numbers=numbers,
         result=result,
         query=raw,
+        explanation=explanation,
     )

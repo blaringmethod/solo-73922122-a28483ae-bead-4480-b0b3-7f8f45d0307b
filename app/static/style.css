@@ -165,6 +165,25 @@ td.rowno { color: var(--muted); width: 2rem; }
 
 .result-head { font-size: 1.05rem; margin: 0 0 .4rem; }
 .explanation p { font-size: 1.12rem; line-height: 1.9; }
+.explain-body { white-space: pre-wrap; }
+.ref {
+  display: inline-block;
+  padding: 0 .3rem;
+  border-radius: 5px;
+  background: #f0e9db;
+  border: 1px solid var(--line);
+  text-decoration: none;
+  font-size: .95em;
+}
+a.ref:hover { background: var(--accent); color: #fff; border-color: var(--accent); }
+.ref-swapping { color: var(--warn); background: #fbf0df; border-color: #e9c99b; border-style: dashed; }
+
+.publish-form .form-row { display: flex; align-items: flex-start; gap: .8rem; flex-wrap: wrap; margin-bottom: .9rem; }
+.publish-form label { min-width: 5.5rem; padding-top: .45rem; color: var(--muted); }
+.publish-form select { flex: 1; min-width: 18rem; padding: .45rem .55rem; border: 1px solid var(--line); border-radius: 7px; font: inherit; background: #fff; }
+.publish-form textarea { flex: 1; min-width: 18rem; padding: .55rem; border: 1px solid var(--line); border-radius: 7px; font: inherit; background: #fff; }
+.problem-list { margin: .4rem 0 0; padding-left: 1.3rem; }
+
 
 footer.footer {
   text-align: center;

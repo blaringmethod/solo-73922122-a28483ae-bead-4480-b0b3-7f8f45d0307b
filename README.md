@@ -40,6 +40,22 @@ DATABASE_PATH=./instance/gallery.db python3 -m app          # 开发服务器
    - 输入墙上号码，或点号码按钮。
    - 有指令待核对时，**新旧两号都显示「换牌中」**，不给讲解；其余号码按现牌查。
    - 已确认/已撤回的指令被重复上报，不改变任何状态，后续指令与查号结果保持原样。
+6. **发布讲解稿**（方案页「发布讲解稿」区块）
+   - 选定展品、贴上讲解稿，再选**印稿所用的换牌进度**：开工前，或某条已确认指令之后。
+   - 发布时把稿中形如「见12号」（兼容全角数字与空格）的引用绑定到**当时占该号**
+     的展品身份，并记录原文位置；发布页还提供每件展品的「预览」链接。
+   - 若某处引用的号码在当时没有展品：**整稿退回**，页面标出那处原文与位置，
+     之前已发布的版本（或原始讲解词）照常展示。
+   - 每件展品可多次发布，游客读到的总是最新版本。
+
+## 讲解稿引用怎么显示
+
+- 游客按号读到已发布讲解时，引用按**同一份当前换牌状态**解析：
+  目标展品现在挂几号就显示「见N号」，若它所在号码正待核对则显示「换牌中」。
+- 引用链接指向展品身份（`/gallery/exhibit/<exhibit_id>?plan=<id>`），而不是号码。
+  因此号码后来换给别的展品，旧页面/旧稿里的链接仍会找到**原先指向的展品**；
+  若那件展品正好在换牌中，只提示稍候。
+- 发布记录与引用绑定都落库，重启后仍能读已发布讲解、打开引用。
 
 ## 最少步数原理
 
@@ -55,7 +71,7 @@ python3 -m pytest tests/ -q                      # 单元 + 集成（Flask 测�
 BASE_URL=http://127.0.0.1:8080 python3 -I scripts/e2e_check.py   # 对运行中服务的 HTTP 端到端走查
 ```
 
-脚本第 4 段会验证「中断续办」：可让它启一个新进程（同一数据库）继续处理待核对指令。
+脚本第 5 段会验证「中断续办」：可让它启一个新进程（同一数据库）继续处理待核对指令。
 `RESTART_CMD` 负责起新进程，`E2E_BASE_FILE` 指向写有新地址的文件；脚本用 `/healthz`
 的 `boot_id` 断言确实是新进程，而不是旧进程还在服务。
 
@@ -71,9 +87,9 @@ BASE_URL=http://127.0.0.1:8210 python3 -I scripts/e2e_check.py
 ```
 app/__init__.py   应用工厂、模板过滤器
 app/db.py         SQLite 连接、BEGIN IMMEDIATE 写事务
-app/schema.sql    表结构（可重复执行）
+app/schema.sql    表结构（可重复执行，含讲解发布与引用绑定）
 app/planner.py    校验与最少步数换牌规划
-app/service.py    方案 / 指令 / 上报 / 查号业务逻辑
+app/service.py    方案 / 指令 / 上报 / 查号 / 讲解发布与引用解析
 app/routes.py     HTTP 路由（HTML + 可选 JSON）
 app/templates/    页面
 scripts/e2e_check.py  端到端验收脚本
@@ -85,5 +101,7 @@ tests/test_app.py     自动化测试
 - `POST /clerk/plans`（表单）→ 302 方案页
 - `POST /clerk/plans/<id>/instructions?format=json` → `{ok, created, instruction:{id,step_index,from_number,to_number,status}}`，新发出为 201，已有待核对为 200
 - `POST /clerk/instructions/<id>/report?format=json`，body `{"number": 3}` → `{ok, result, instruction_status, changed, message}`，`result ∈ {confirmed, withdrawn, mismatch, invalid, already_finalized}`
+- `POST /clerk/plans/<id>/publish?format=json`，body `{"exhibit_id": 1, "text": "…见2号…", "basis": "initial"}` 或 `{"basis_kind": "instruction", "basis_instruction_id": 3}` → `{ok, publication:{id, exhibit_id, basis_kind, basis_instruction_id, references:[{ordinal, raw, target_number, target_exhibit_id}]}}`；引用无展品时 400，`{ok:false, error, problems:[{ordinal, raw, start, end, number}]}`
 - `GET /gallery/lookup?number=3&plan=<id>`（HTML）
+- `GET /gallery/exhibit/<exhibit_id>?plan=<id>`（HTML）旧稿引用的稳定地址：按展品身份打开讲解，号码换过也能找到；目标待核对时提示稍候
 - `GET /healthz` → `{"ok": true, "boot_id": "..."}`（`boot_id` 每次进程启动变化，便于确认重启）

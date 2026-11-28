@@ -36,14 +36,44 @@
   {% if result %}
     <section class="card result result-{{ result.kind }}">
       {% if result.kind == 'found' %}
-        <p class="result-head">号码 <strong>{{ result.query }}</strong> · {{ result.exhibit.explanation[:20] }}{% if result.exhibit.explanation|length > 20 %}…{% endif %}</p>
+        <p class="result-head">
+          {% if aimed_at_exhibit %}
+            旧稿链接指向的展品 · 现挂在 <strong>{{ result.query }}</strong> 号
+          {% else %}
+            号码 <strong>{{ result.query }}</strong> · {{ result.exhibit.explanation[:20] }}{% if result.exhibit.explanation|length > 20 %}…{% endif %}
+          {% endif %}
+        </p>
         <article class="explanation">
           <h2>{{ result.query }} 号展品</h2>
-          <p>{{ result.exhibit.explanation }}</p>
+          {% if explanation %}
+            <p class="explain-body">
+              {%- for seg in explanation.segments -%}
+                {%- if seg.kind == 'text' -%}
+                  {{ seg.text }}
+                {%- elif seg.swapping -%}
+                  <span class="ref ref-swapping" title="原稿：{{ seg.raw }}">换牌中</span>
+                {%- else -%}
+                  <a class="ref" href="{{ url_for('main.gallery_exhibit', exhibit_id=seg.exhibit_id, plan=plan.id) }}">见{{ seg.current_number }}号</a>
+                {%- endif -%}
+              {%- endfor -%}
+            </p>
+            {% if explanation.publication %}
+              <p class="hint">已发布讲解 · 版本 #{{ explanation.publication.id }}</p>
+            {% endif %}
+          {% else %}
+            <p>{{ result.exhibit.explanation }}</p>
+          {% endif %}
         </article>
       {% elif result.kind == 'swapping' %}
         <div class="banner warn">
-          <p class="result-head">号码 <strong>{{ result.query }}</strong></p>
+          <p class="result-head">
+            {% if aimed_at_exhibit %}
+              旧稿链接指向的展品正在换牌中
+              {% if result.query %}（原号码 {{ result.query }}）{% endif %}
+            {% else %}
+              号码 <strong>{{ result.query }}</strong>
+            {% endif %}
+          </p>
           <p>该号正在换牌中，暂时无法提供讲解。请稍后再试，或先查询其他号码。</p>
         </div>
       {% elif result.kind == 'empty' %}
